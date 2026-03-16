@@ -323,7 +323,7 @@ class SamsungHealthManager(
             val startTime = if (sinceTimestamp != null) {
                 LocalDateTime.ofInstant(Instant.ofEpochMilli(sinceTimestamp + 1), ZoneId.systemDefault())
             } else {
-                LocalDateTime.now().minusDays(30)
+                LocalDateTime.of(2000, 1, 1, 0, 0)
             }
             val endTime = LocalDateTime.now()
             val timeFilter = LocalTimeFilter.of(startTime, endTime)
@@ -401,7 +401,7 @@ class SamsungHealthManager(
             } else {
                 LocalDateTime.now()
             }
-            val startTime = LocalDateTime.now().minusDays(30)
+            val startTime = LocalDateTime.of(2000, 1, 1, 0, 0)
             val timeFilter = LocalTimeFilter.of(startTime, endTime)
 
             var hasGrouping = false
