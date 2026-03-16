@@ -3,9 +3,11 @@ package com.openwearables.health.sdk
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.work.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -67,6 +69,8 @@ class SyncManager(
 ) {
     companion object {
         private const val TAG = "SyncManager"
+        private const val SYNC_TIMEOUT_MS = 5 * 60 * 1000L  // 5 minutes
+        private const val SYNC_STATE_MAX_AGE_MS = 10 * 60 * 1000L  // 10 minutes
 
         val sharedHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
@@ -201,46 +205,58 @@ class SyncManager(
         }
 
         try {
-            val userId = secureStorage.getUserId()
-            if (userId == null || !secureStorage.hasAuth) {
-                logger("No credentials for sync")
-                return
-            }
-
-            val endpoint = buildSyncEndpoint(host, customSyncUrl, userId)
-
-            val trackedTypes = healthProvider.getTrackedTypes().toList()
-            if (trackedTypes.isEmpty()) {
-                logger("No tracked types configured")
-                return
-            }
-
-            val existingState = stateMutex.withLock { loadSyncStateFromDisk() }
-            val isResuming = existingState != null && existingState.hasProgress
-
-            val startIndex: Int
-            if (isResuming) {
-                logger("Sync: resuming (${existingState!!.totalSentCount} sent, ${existingState.completedTypes.size}/${trackedTypes.size} types done)")
-                startIndex = existingState.currentTypeIndex
-                stateMutex.withLock { inMemoryState = existingState }
-            } else {
-                val mode = if (fullExport) "full export" else "incremental"
-                logger("Sync: starting ($mode, ${trackedTypes.size} types, ${healthProvider.providerName})")
-                stateMutex.withLock {
-                    inMemoryState = SyncState(
-                        userKey = userKey(), fullExport = fullExport,
-                        createdAt = System.currentTimeMillis()
-                    )
-                    persistStateToDisk()
+            withTimeout(SYNC_TIMEOUT_MS) {
+                val userId = secureStorage.getUserId()
+                if (userId == null || !secureStorage.hasAuth) {
+                    logger("No credentials for sync")
+                    return@withTimeout
                 }
-                startIndex = 0
-            }
 
-            processTypes(trackedTypes, startIndex, fullExport, endpoint)
+                val endpoint = buildSyncEndpoint(host, customSyncUrl, userId)
+
+                val trackedTypes = healthProvider.getTrackedTypes().toList()
+                if (trackedTypes.isEmpty()) {
+                    logger("No tracked types configured")
+                    return@withTimeout
+                }
+
+                val existingState = stateMutex.withLock { loadSyncStateFromDisk() }
+                val isResuming = existingState != null && existingState.hasProgress
+                val isStale = existingState != null &&
+                    (System.currentTimeMillis() - existingState.createdAt) > SYNC_STATE_MAX_AGE_MS
+
+                val startIndex: Int
+                if (isResuming && !isStale) {
+                    logger("Sync: resuming (${existingState!!.totalSentCount} sent, ${existingState.completedTypes.size}/${trackedTypes.size} types done)")
+                    startIndex = existingState.currentTypeIndex
+                    stateMutex.withLock { inMemoryState = existingState }
+                } else {
+                    if (isStale) {
+                        logger("Sync: discarding stale session (age ${(System.currentTimeMillis() - existingState!!.createdAt) / 1000}s)")
+                        stateMutex.withLock { clearSyncSessionInternal() }
+                    }
+                    val mode = if (fullExport) "full export" else "incremental"
+                    logger("Sync: starting ($mode, ${trackedTypes.size} types, ${healthProvider.providerName})")
+                    stateMutex.withLock {
+                        inMemoryState = SyncState(
+                            userKey = userKey(), fullExport = fullExport,
+                            createdAt = System.currentTimeMillis()
+                        )
+                        persistStateToDisk()
+                    }
+                    startIndex = 0
+                }
+
+                processTypes(trackedTypes, startIndex, fullExport, endpoint)
+            }
+        } catch (e: CancellationException) {
+            logger("Sync: timed out after ${SYNC_TIMEOUT_MS / 1000}s")
+            stateMutex.withLock { clearSyncSessionInternal() }
         } finally {
             isSyncing.set(false)
         }
     }
+
 
     private suspend fun processTypes(
         types: List<String>,
@@ -417,8 +433,9 @@ class SyncManager(
 
             if (response.isSuccessful && responseBody != null) {
                 val jsonObj = json.parseToJsonElement(responseBody).jsonObject
-                val newAccessToken = jsonObj["access_token"]?.jsonPrimitive?.contentOrNull
-                if (newAccessToken != null) {
+                val rawAccessToken = jsonObj["access_token"]?.jsonPrimitive?.contentOrNull
+                if (rawAccessToken != null) {
+                    val newAccessToken = if (rawAccessToken.startsWith("Bearer ")) rawAccessToken else "Bearer $rawAccessToken"
                     val newRefreshToken = jsonObj["refresh_token"]?.jsonPrimitive?.contentOrNull
                     secureStorage.updateTokens(newAccessToken, newRefreshToken)
                     logger("Token refreshed")
